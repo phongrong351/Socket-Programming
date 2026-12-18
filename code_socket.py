@@ -1,4 +1,5 @@
 import argparse
+import ipaddress
 import os
 import re
 import socket
@@ -7,6 +8,11 @@ import time
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.patch_stdout import patch_stdout
+
+try:
+    import psutil
+except ImportError:
+    psutil = None
 
 UDP_PORT = 9999
 CHUNK = 64 * 1024        # kích thước khối file: 64 KB
@@ -60,17 +66,51 @@ def close_socket(sock):
 # ===================================================================
 # UDP: thông báo hiện diện và phát hiện peer
 # ===================================================================
-def send_presence():
-    """Broadcast 1 gói HELLO."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-    packet = f"HELLO|{my_name}|{my_port}|{my_status}".encode()
-    for address in ("255.255.255.255", "127.255.255.255"):
+def local_ipv4_nets():
+    """Danh sách (IP, địa chỉ broadcast) của các giao diện mạng IPv4."""
+    nets = []
+    if psutil:
+        for infos in psutil.net_if_addrs().values():
+            for info in infos:
+                if (info.family != socket.AF_INET or not info.netmask
+                        or info.address.startswith("127.")):
+                    continue
+                try:
+                    net = ipaddress.ip_network(f"{info.address}/{info.netmask}",
+                                               strict=False)
+                except ValueError:
+                    continue
+                if net.prefixlen < 31:
+                    nets.append((info.address, str(net.broadcast_address)))
+    else:                                 # không có psutil: giả định subnet /24
         try:
-            sock.sendto(packet, (address, UDP_PORT))
+            for ip in socket.gethostbyname_ex(socket.gethostname())[2]:
+                if not ip.startswith("127."):
+                    nets.append((ip, ip.rsplit(".", 1)[0] + ".255"))
         except OSError:
             pass
-    sock.close()
+    return nets
+
+
+def send_presence():
+    """Gửi 1 gói HELLO qua từng giao diện mạng."""
+    packet = f"HELLO|{my_name}|{my_port}|{my_status}".encode()
+    sources = [(ip, {bcast, "255.255.255.255"}) for ip, bcast in local_ipv4_nets()]
+    sources.append(("", {"127.255.255.255", "255.255.255.255"}))   # loopback
+    for ip, targets in sources:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.bind((ip, 0))
+            for target in targets:
+                try:
+                    sock.sendto(packet, (target, UDP_PORT))
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        finally:
+            sock.close()
 
 
 def udp_broadcaster():
@@ -493,6 +533,8 @@ def main():
     download_dir = os.path.join("downloads", re.sub(r"[^\w.-]", "_", my_name))
 
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if os.name != "nt":                   # cho phép bind lại cổng đang TIME_WAIT
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         server.bind(("", my_port))
     except OSError as error:
@@ -510,6 +552,8 @@ def main():
     with patch_stdout():
         print(f"[*] {my_name} | Listening on TCP port {my_port} | "
               f"Broadcasting on UDP port {UDP_PORT}")
+        if psutil is None:
+            print("[!] Chưa cài psutil, danh sách giao diện mạng có thể không đầy đủ (pip install psutil)")
         while True:
             try:
                 line = session.prompt().strip()
